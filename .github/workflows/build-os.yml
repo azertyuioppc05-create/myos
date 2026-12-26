@@ -7,9 +7,70 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Write build script
+        run: |
+          cat > build.sh <<'SCRIPT'
+          #!/bin/sh
+          # Runs inside an Alpine Linux container and writes out/myos.iso
+          set -eu
+          NAME="MyOS"
+          apk add --no-cache syslinux xorriso cpio
+
+          R=/tmp/root
+          mkdir -p $R/etc/apk /tmp/iso/isolinux /work/out
+          cp -r /etc/apk/repositories /etc/apk/keys $R/etc/apk/
+          apk add --root $R --initdb --no-cache alpine-base linux-virt nano
+
+          cat > $R/init <<'INIT'
+          #!/bin/sh
+          mount -t proc proc /proc
+          mount -t sysfs sys /sys
+          mount -t devtmpfs dev /dev
+          exec /sbin/init
+          INIT
+          chmod +x $R/init
+
+          cat > $R/etc/inittab <<'TAB'
+          ::sysinit:/etc/startup
+          tty1::respawn:-/bin/sh
+          ::ctrlaltdel:/sbin/reboot
+          TAB
+
+          cat > $R/etc/startup <<'UP'
+          #!/bin/sh
+          hostname myos
+          for m in e1000 ne2k-pci 8139cp virtio_net; do modprobe $m 2>/dev/null; done
+          ip link set lo up
+          if [ -e /sys/class/net/eth0 ]; then
+            ip link set eth0 up
+            udhcpc -i eth0 -n -q
+          fi
+          clear
+          cat /etc/motd
+          UP
+          chmod +x $R/etc/startup
+          printf '\nWelcome to %s\nType commands below. "poweroff -f" shuts down.\n\n' "$NAME" > $R/etc/motd
+
+          cp $R/boot/vmlinuz-virt /tmp/iso/vmlinuz
+          (cd $R && find . -path ./boot -prune -o -print | cpio -o -H newc | gzip -9) > /tmp/iso/initrd.gz
+
+          cp /usr/share/syslinux/isolinux.bin /usr/share/syslinux/ldlinux.c32 /tmp/iso/isolinux/
+          cat > /tmp/iso/isolinux/isolinux.cfg <<'CFG'
+          DEFAULT myos
+          PROMPT 0
+          LABEL myos
+            KERNEL /vmlinuz
+            APPEND initrd=/initrd.gz quiet
+          CFG
+
+          xorriso -as mkisofs -o /work/out/myos.iso -V MYOS \
+            -b isolinux/isolinux.bin -c isolinux/boot.cat \
+            -no-emul-boot -boot-load-size 4 -boot-info-table /tmp/iso
+          SCRIPT
+
       - name: Build ISO
         run: docker run --rm -v "$PWD:/work" i386/alpine:3.21 sh /work/build.sh
+
       - uses: actions/upload-artifact@v4
         with:
           name: myos-iso
